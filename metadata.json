@@ -1,0 +1,8 @@
+{
+  "name": "SpriteCut Studio",
+  "description": "Công cụ tách nền nhân vật 2D chuyên dụng cho animation với xuất PNG kênh alpha trong suốt, Magic Wand, AI Subject Cutout và cọ tẩy/khôi phục.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
