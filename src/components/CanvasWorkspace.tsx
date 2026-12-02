@@ -35,6 +35,8 @@ interface CanvasWorkspaceProps {
   onBrushStart: (x: number, y: number) => void;
   onBrushMove: (x0: number, y0: number, x1: number, y1: number) => void;
   onBrushEnd: () => void;
+  onBoxErase: (x0: number, y0: number, x1: number, y1: number) => void;
+  onLassoErase: (points: Array<{ x: number; y: number }>) => void;
   onUploadFile: (file: File) => void;
   samples: SamplePreset[];
   onSelectSample: (sample: SamplePreset) => void;
@@ -67,6 +69,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   onBrushStart,
   onBrushMove,
   onBrushEnd,
+  onBoxErase,
+  onLassoErase,
   onUploadFile,
   samples,
   onSelectSample,
@@ -83,8 +87,16 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const [hoverColor, setHoverColor] = useState<PickedColorInfo | null>(null);
   const [failedThumbs, setFailedThumbs] = useState<Record<string, boolean>>({});
 
+  const [boxDrag, setBoxDrag] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  } | null>(null);
+  const [lassoPoints, setLassoPoints] = useState<Array<{ x: number; y: number }>>([]);
+
   const interactionRef = useRef<{
-    mode: "none" | "pan" | "brush";
+    mode: "none" | "pan" | "brush" | "box" | "lasso";
     lastClientX: number;
     lastClientY: number;
     lastImgX: number;
@@ -97,7 +109,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     lastImgY: 0,
   });
 
-  // Render workingData / originalData / alpha-mask / xray-restore onto main canvas
   useEffect(() => {
     if (!doc) return;
     const canvas = canvasRef.current;
@@ -130,7 +141,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
-    // Optional faint ghost of original image while in Restore mode
     if (tool === "restore" && brushSettings.xrayRestore) {
       let ghost = ghostCanvasRef.current;
       if (!ghost) {
@@ -153,7 +163,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         ctx.drawImage(ghost, 0, 0);
         ctx.restore();
 
-        // Composite workingData cleanly on top
         const fgCanvas = document.createElement("canvas");
         fgCanvas.width = doc.width;
         fgCanvas.height = doc.height;
@@ -187,16 +196,17 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   }, [doc, onPanChange, onZoomChange]);
 
   const clientToImageCoords = useCallback(
-    (clientX: number, clientY: number): { x: number; y: number } | null => {
+    (clientX: number, clientY: number, clampToBounds = false): { x: number; y: number } | null => {
       if (!doc || !canvasRef.current) return null;
       const rect = canvasRef.current.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return null;
-      const rx = ((clientX - rect.left) / rect.width) * doc.width;
-      const ry = ((clientY - rect.top) / rect.height) * doc.height;
-      return {
-        x: Math.floor(rx),
-        y: Math.floor(ry),
-      };
+      let rx = Math.floor(((clientX - rect.left) / rect.width) * doc.width);
+      let ry = Math.floor(((clientY - rect.top) / rect.height) * doc.height);
+      if (clampToBounds) {
+        rx = Math.max(0, Math.min(doc.width - 1, rx));
+        ry = Math.max(0, Math.min(doc.height - 1, ry));
+      }
+      return { x: rx, y: ry };
     },
     [doc]
   );
@@ -236,7 +246,38 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
 
     if (e.button !== 0) return;
-    const coords = clientToImageCoords(e.clientX, e.clientY);
+
+    if (tool === "box-erase") {
+      const clamped = clientToImageCoords(e.clientX, e.clientY, true);
+      if (!clamped) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      interactionRef.current = {
+        mode: "box",
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        lastImgX: clamped.x,
+        lastImgY: clamped.y,
+      };
+      setBoxDrag({ x0: clamped.x, y0: clamped.y, x1: clamped.x, y1: clamped.y });
+      return;
+    }
+
+    if (tool === "lasso-erase") {
+      const clamped = clientToImageCoords(e.clientX, e.clientY, true);
+      if (!clamped) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      interactionRef.current = {
+        mode: "lasso",
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        lastImgX: clamped.x,
+        lastImgY: clamped.y,
+      };
+      setLassoPoints([clamped]);
+      return;
+    }
+
+    const coords = clientToImageCoords(e.clientX, e.clientY, false);
     if (!coords) return;
     if (coords.x < 0 || coords.x >= doc.width || coords.y < 0 || coords.y >= doc.height) return;
 
@@ -266,7 +307,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       y: e.clientY - vpRect.top,
     });
 
-    const coords = clientToImageCoords(e.clientX, e.clientY);
+    const coords = clientToImageCoords(e.clientX, e.clientY, false);
     setCursorImgPos(coords);
 
     if (coords && coords.x >= 0 && coords.x < doc.width && coords.y >= 0 && coords.y < doc.height) {
@@ -289,6 +330,28 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
+    if (active.mode === "box") {
+      const clamped = clientToImageCoords(e.clientX, e.clientY, true);
+      if (clamped) {
+        setBoxDrag((prev) => (prev ? { ...prev, x1: clamped.x, y1: clamped.y } : null));
+      }
+      return;
+    }
+
+    if (active.mode === "lasso") {
+      const clamped = clientToImageCoords(e.clientX, e.clientY, true);
+      if (clamped) {
+        const dx = clamped.x - active.lastImgX;
+        const dy = clamped.y - active.lastImgY;
+        if (dx * dx + dy * dy >= 4) {
+          active.lastImgX = clamped.x;
+          active.lastImgY = clamped.y;
+          setLassoPoints((prev) => [...prev, clamped]);
+        }
+      }
+      return;
+    }
+
     if (active.mode === "brush" && coords) {
       onBrushMove(active.lastImgX, active.lastImgY, coords.x, coords.y);
       active.lastImgX = coords.x;
@@ -297,9 +360,19 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (interactionRef.current.mode === "brush") {
+    const mode = interactionRef.current.mode;
+    if (mode === "brush") {
       onBrushEnd();
+    } else if (mode === "box" && boxDrag) {
+      onBoxErase(boxDrag.x0, boxDrag.y0, boxDrag.x1, boxDrag.y1);
+      setBoxDrag(null);
+    } else if (mode === "lasso") {
+      if (lassoPoints.length >= 3) {
+        onLassoErase(lassoPoints);
+      }
+      setLassoPoints([]);
     }
+
     interactionRef.current.mode = "none";
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -335,7 +408,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const cursorStyle =
     tool === "pan" || spacePressed
       ? "grab"
-      : tool === "wand"
+      : tool === "wand" || tool === "box-erase" || tool === "lasso-erase"
       ? "crosshair"
       : tool === "erase" || tool === "restore"
       ? "none"
@@ -343,7 +416,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const brushScreenDiameter = Math.max(4, brushSettings.size * zoom);
 
-  // Empty State: Clean Dropzone + Sample 2D Character Presets
   if (!doc) {
     return (
       <div
@@ -370,9 +442,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
         <div
           className={`w-full max-w-3xl border rounded-xl p-8 transition-colors ${
-            isDragOver
-              ? "border-sky-400 bg-sky-500/5"
-              : "border-[#232A36] bg-[#12161F]"
+            isDragOver ? "border-sky-400 bg-sky-500/5" : "border-[#232A36] bg-[#12161F]"
           }`}
         >
           <div className="flex flex-col items-center text-center">
@@ -384,7 +454,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
             </h1>
             <p className="mt-2.5 text-sm text-[#8B949E] max-w-xl leading-relaxed">
               Tải lên ảnh nhân vật (PNG, JPG, WebP) hoặc dán từ clipboard (Ctrl+V). Hỗ trợ tách
-              màu tự động, tách chủ thể AI, tẩy thủ công và cọ khôi phục nét vẽ bị xóa nhầm.
+              màu tự động, tách chủ thể AI, xóa khung viền, xóa đường kẻ chia ô và xóa/khôi phục
+              thủ công.
             </p>
 
             <div className="mt-6 flex items-center gap-3">
@@ -475,7 +546,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleDrop}
     >
-      {/* Centered & Transformed Artboard */}
+      {/* Centered & Transformed Artboard (outer outline sits strictly outside canvas pixels) */}
       <div
         className="absolute inset-0 flex items-center justify-center pointer-events-none"
         style={{
@@ -483,11 +554,13 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         }}
       >
         <div
-          className={`relative shadow-2xl ring-1 ring-white/10 ${bgProps.className}`}
+          className={`relative shadow-2xl ${bgProps.className}`}
           style={{
             ...bgProps.style,
             width: doc.width * zoom,
             height: doc.height * zoom,
+            outline: "1px dashed rgba(148, 163, 184, 0.22)",
+            outlineOffset: "3px",
           }}
         >
           <canvas
@@ -497,6 +570,36 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
               imageRendering: zoom >= 2 ? "pixelated" : "auto",
             }}
           />
+
+          {/* Box Erase Marquee Overlay */}
+          {boxDrag && (
+            <div
+              className="absolute border border-rose-400 bg-rose-500/20 pointer-events-none"
+              style={{
+                left: Math.min(boxDrag.x0, boxDrag.x1) * zoom,
+                top: Math.min(boxDrag.y0, boxDrag.y1) * zoom,
+                width: (Math.abs(boxDrag.x1 - boxDrag.x0) + 1) * zoom,
+                height: (Math.abs(boxDrag.y1 - boxDrag.y0) + 1) * zoom,
+              }}
+            />
+          )}
+
+          {/* Freehand Lasso Erase SVG Overlay */}
+          {lassoPoints.length > 1 && (
+            <svg
+              className="absolute inset-0 w-full h-full pointer-events-none overflow-visible"
+              viewBox={`0 0 ${doc.width} ${doc.height}`}
+              preserveAspectRatio="none"
+            >
+              <polygon
+                points={lassoPoints.map((p) => `${p.x},${p.y}`).join(" ")}
+                fill="rgba(244, 63, 94, 0.22)"
+                stroke="#FB7185"
+                strokeWidth={Math.max(1, 1.5 / zoom)}
+                strokeDasharray={`${Math.max(2, 4 / zoom)} ${Math.max(2, 3 / zoom)}`}
+              />
+            </svg>
+          )}
         </div>
       </div>
 
@@ -518,7 +621,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         />
       )}
 
-      {/* Top-Left Live Pixel / Color Inspection Readout (No pill clutter, clean hairline bar) */}
+      {/* Top-Left Live Pixel / Color Inspection Readout */}
       <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-3 px-3 py-1.5 rounded-md bg-[#12161F]/90 border border-[#232A36] text-xs text-[#C9D1D9] backdrop-blur-sm">
         <span className="font-mono text-[#E6EDF3]">
           {doc.width} × {doc.height} px
@@ -553,12 +656,11 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Bottom Floating Canvas Controls: Preview Background + Compare + Zoom */}
+      {/* Bottom Floating Canvas Controls */}
       <div
         className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#161B24]/95 border border-[#232A36] shadow-xl backdrop-blur-md max-w-[96%] overflow-x-auto"
         onPointerDown={(e) => e.stopPropagation()}
       >
-        {/* Background Preview Segmented Bar */}
         <div className="flex items-center gap-1 pr-2 border-r border-[#232A36]">
           {BG_OPTIONS.map((opt) => {
             const active = previewBg === opt.id;
@@ -583,7 +685,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           })}
         </div>
 
-        {/* Hold or Toggle Original Compare */}
         <button
           type="button"
           onPointerDown={() => onToggleOriginal(true)}
@@ -602,7 +703,6 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           <span>Giữ xem gốc</span>
         </button>
 
-        {/* Zoom Controls */}
         <div className="flex items-center gap-1 pl-2 border-l border-[#232A36]">
           <button
             type="button"

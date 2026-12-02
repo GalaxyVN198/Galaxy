@@ -18,12 +18,12 @@ export function colorDistance(
   const weightR = 2 + rMean / 256;
   const weightG = 4.0;
   const weightB = 2 + (255 - rMean) / 256;
-  // Max possible sqrt(3*255^2 + 4*255^2 + 2*255^2) = 3 * 255 = 765
   return Math.sqrt(weightR * dr * dr + weightG * dg * dg + weightB * db * db) / 3;
 }
 
 export function rgbToHex(r: number, g: number, b: number): string {
-  const toHex = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
+  const toHex = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0");
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`.toUpperCase();
 }
 
@@ -46,7 +46,6 @@ export function hexToRgb(hex: string): [number, number, number] | null {
 
 /**
  * Computes normalized Sobel gradient magnitude (0..1) per pixel.
- * Strong 2D lineart outlines create sharp spikes in this map.
  */
 export function computeEdgeMap(
   data: Uint8ClampedArray,
@@ -96,9 +95,61 @@ export function computeOpaqueCoverage(data: Uint8ClampedArray): number {
 }
 
 /**
+ * Cleans 1-2px residual outer white/anti-aliased frame pixels along the image perimeter
+ * when adjacent to already-transparent background pixels.
+ */
+function cleanOuterPerimeterWhiteFrameInPlace(
+  data: Uint8ClampedArray,
+  width: number,
+  height: number
+): void {
+  const margin = 3;
+  // Pass 1..2 from inside out towards edges
+  for (let pass = 0; pass < 2; pass++) {
+    const snapshot = new Uint8ClampedArray(data);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (x >= margin && x < width - margin && y >= margin && y < height - margin) {
+          continue;
+        }
+        const idx = y * width + x;
+        const p = idx * 4;
+        if (snapshot[p + 3] === 0) continue;
+
+        // Check if adjacent to transparent pixel
+        let touchesTransparent = false;
+        for (let dy = -1; dy <= 1 && !touchesTransparent; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= height) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= width || (dx === 0 && dy === 0)) continue;
+            if (snapshot[(ny * width + nx) * 4 + 3] < 30) {
+              touchesTransparent = true;
+              break;
+            }
+          }
+        }
+        if (!touchesTransparent) continue;
+
+        const r = snapshot[p];
+        const g = snapshot[p + 1];
+        const b = snapshot[p + 2];
+        const maxC = Math.max(r, g, b);
+        const minC = Math.min(r, g, b);
+        const isLightBorder = minC > 195 && maxC - minC < 32;
+        const isSemiTransparent = snapshot[p + 3] < 220;
+
+        if (isLightBorder || isSemiTransparent) {
+          data[p + 3] = 0;
+        }
+      }
+    }
+  }
+}
+
+/**
  * Magic Wand / Color Flood-Fill or Global Color Removal.
- * Reads color from `originalData` so repeated adjustments stay accurate,
- * and updates alpha channel in a fresh copy of `workingData`.
  */
 export function magicWandRemove(
   workingData: Uint8ClampedArray,
@@ -127,13 +178,19 @@ export function magicWandRemove(
     for (let i = 0; i < total; i++) {
       const p = i * 4;
       if (next[p + 3] === 0) continue;
-      const dist = colorDistance(sr, sg, sb, originalData[p], originalData[p + 1], originalData[p + 2]);
+      const dist = colorDistance(
+        sr,
+        sg,
+        sb,
+        originalData[p],
+        originalData[p + 1],
+        originalData[p + 2]
+      );
       if (dist <= tol) {
         removedMask[i] = 1;
       }
     }
   } else {
-    // Fast typed-array BFS flood fill
     const visited = new Uint8Array(total);
     const queue = new Int32Array(total);
     let head = 0;
@@ -145,11 +202,17 @@ export function magicWandRemove(
     while (head < tail) {
       const idx = queue[head++];
       const p = idx * 4;
-      const dist = colorDistance(sr, sg, sb, originalData[p], originalData[p + 1], originalData[p + 2]);
+      const dist = colorDistance(
+        sr,
+        sg,
+        sb,
+        originalData[p],
+        originalData[p + 1],
+        originalData[p + 2]
+      );
 
       if (dist > tol) continue;
 
-      // Smart outline barrier: avoid jumping across crisp dark 2D ink lines
       if (
         settings.smartOutlineLock &&
         idx !== seedIdx &&
@@ -195,14 +258,12 @@ export function magicWandRemove(
     }
   }
 
-  // Apply removal
   for (let i = 0; i < total; i++) {
     if (removedMask[i]) {
       next[i * 4 + 3] = 0;
     }
   }
 
-  // Optional 1..3px soft edge feather on newly created boundary
   if (settings.feather > 0) {
     const r = Math.min(3, Math.max(1, Math.round(settings.feather)));
     const distToRemoved = new Uint8Array(total);
@@ -250,7 +311,8 @@ export function magicWandRemove(
     }
   }
 
-  // Optional defringe of 1px halo against sampled background color
+  cleanOuterPerimeterWhiteFrameInPlace(next, width, height);
+
   if (settings.defringeOnCut) {
     decontaminateBoundaryInPlace(next, width, height, [sr, sg, sb]);
   }
@@ -259,8 +321,7 @@ export function magicWandRemove(
 }
 
 /**
- * Decontaminates semi-transparent or 1px rim pixels that carry color spill from
- * the background color by pulling RGB toward nearest interior opaque pixel.
+ * Decontaminates semi-transparent or 1px rim pixels across the entire image (including outer borders).
  */
 function decontaminateBoundaryInPlace(
   data: Uint8ClampedArray,
@@ -269,19 +330,21 @@ function decontaminateBoundaryInPlace(
   bgColor?: [number, number, number]
 ): void {
   const copy = new Uint8ClampedArray(data);
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
       const idx = y * width + x;
       const p = idx * 4;
       const a = copy[p + 3];
       if (a === 0) continue;
 
-      // Check if adjacent to transparent pixel
       let touchesTransparent = false;
       for (let dy = -1; dy <= 1 && !touchesTransparent; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
         for (let dx = -1; dx <= 1; dx++) {
-          if (dx === 0 && dy === 0) continue;
-          const na = copy[((y + dy) * width + (x + dx)) * 4 + 3];
+          const nx = x + dx;
+          if (nx < 0 || nx >= width || (dx === 0 && dy === 0)) continue;
+          const na = copy[(ny * width + nx) * 4 + 3];
           if (na < 20) {
             touchesTransparent = true;
             break;
@@ -291,10 +354,11 @@ function decontaminateBoundaryInPlace(
 
       if (!touchesTransparent && a >= 245) continue;
 
-      // If pixel matches background spill closely or is semi-transparent, replace RGB with nearest solid interior pixel
       const shouldClean =
         a < 245 ||
-        (bgColor && colorDistance(copy[p], copy[p + 1], copy[p + 2], bgColor[0], bgColor[1], bgColor[2]) < 52);
+        (bgColor &&
+          colorDistance(copy[p], copy[p + 1], copy[p + 2], bgColor[0], bgColor[1], bgColor[2]) <
+            52);
 
       if (!shouldClean) continue;
 
@@ -311,10 +375,16 @@ function decontaminateBoundaryInPlace(
           if (nx < 0 || nx >= width) continue;
           const np = (ny * width + nx) * 4;
           if (copy[np + 3] >= 248) {
-            // Prefer interior pixel that is NOT the background color
             if (
               bgColor &&
-              colorDistance(copy[np], copy[np + 1], copy[np + 2], bgColor[0], bgColor[1], bgColor[2]) < 28
+              colorDistance(
+                copy[np],
+                copy[np + 1],
+                copy[np + 2],
+                bgColor[0],
+                bgColor[1],
+                bgColor[2]
+              ) < 28
             ) {
               continue;
             }
@@ -348,25 +418,30 @@ export function defringeAlphaEdge(
   return next;
 }
 
+/**
+ * Erodes boundary by 1px cleanly across the entire image including outer edges (0..width-1, 0..height-1).
+ */
 export function erodeAlphaEdge(
   workingData: Uint8ClampedArray,
   width: number,
   height: number
 ): Uint8ClampedArray {
   const next = new Uint8ClampedArray(workingData);
-  for (let y = 1; y < height - 1; y++) {
-    for (let x = 1; x < width - 1; x++) {
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
       const idx = y * width + x;
       const p = idx * 4;
       const a = workingData[p + 3];
       if (a === 0) continue;
 
-      const up = workingData[((y - 1) * width + x) * 4 + 3];
-      const down = workingData[((y + 1) * width + x) * 4 + 3];
-      const left = workingData[(y * width + (x - 1)) * 4 + 3];
-      const right = workingData[(y * width + (x + 1)) * 4 + 3];
+      let minNeighbor = 255;
+      if (y > 0) minNeighbor = Math.min(minNeighbor, workingData[((y - 1) * width + x) * 4 + 3]);
+      if (y < height - 1)
+        minNeighbor = Math.min(minNeighbor, workingData[((y + 1) * width + x) * 4 + 3]);
+      if (x > 0) minNeighbor = Math.min(minNeighbor, workingData[(y * width + (x - 1)) * 4 + 3]);
+      if (x < width - 1)
+        minNeighbor = Math.min(minNeighbor, workingData[(y * width + (x + 1)) * 4 + 3]);
 
-      const minNeighbor = Math.min(up, down, left, right);
       if (minNeighbor === 0) {
         next[p + 3] = 0;
       } else if (minNeighbor < a) {
@@ -378,7 +453,507 @@ export function erodeAlphaEdge(
 }
 
 /**
- * Smooth brush stroke (Eraser or Restore) with Hardness, Smart Edge 2D lineart protection.
+ * Removes the outer white/colored border frame around the entire image perimeter.
+ */
+export function removeOuterBorderFrame(
+  workingData: Uint8ClampedArray,
+  originalData: Uint8ClampedArray,
+  width: number,
+  height: number,
+  thickness: number,
+  forceStrip: boolean
+): { nextData: Uint8ClampedArray; removedCount: number } {
+  const next = new Uint8ClampedArray(workingData);
+  const t = Math.max(1, Math.min(Math.floor(Math.min(width, height) / 4), Math.round(thickness)));
+  let removedCount = 0;
+
+  if (forceStrip) {
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (x < t || x >= width - t || y < t || y >= height - t) {
+          const p = (y * width + x) * 4;
+          if (next[p + 3] > 0) {
+            next[p + 3] = 0;
+            removedCount++;
+          }
+        }
+      }
+    }
+    return { nextData: next, removedCount };
+  }
+
+  // Smart outer frame detection: collect edge samples from the 4 extreme perimeter lines
+  const edgeSamples: Array<[number, number, number]> = [];
+  for (let x = 0; x < width; x += Math.max(1, Math.floor(width / 64))) {
+    const pTop = x * 4;
+    const pBot = ((height - 1) * width + x) * 4;
+    edgeSamples.push([originalData[pTop], originalData[pTop + 1], originalData[pTop + 2]]);
+    edgeSamples.push([originalData[pBot], originalData[pBot + 1], originalData[pBot + 2]]);
+  }
+  for (let y = 0; y < height; y += Math.max(1, Math.floor(height / 64))) {
+    const pLeft = (y * width) * 4;
+    const pRight = (y * width + (width - 1)) * 4;
+    edgeSamples.push([originalData[pLeft], originalData[pLeft + 1], originalData[pLeft + 2]]);
+    edgeSamples.push([originalData[pRight], originalData[pRight + 1], originalData[pRight + 2]]);
+  }
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (x >= t && x < width - t && y >= t && y < height - t) continue;
+      const p = (y * width + x) * 4;
+      if (next[p + 3] === 0) continue;
+
+      const r = originalData[p];
+      const g = originalData[p + 1];
+      const b = originalData[p + 2];
+
+      const isNearWhite = r > 205 && g > 205 && b > 205 && Math.max(r, g, b) - Math.min(r, g, b) < 35;
+      const isNearBlackFrame = r < 40 && g < 40 && b < 40;
+      const dEdge = minColorDistToPalette(r, g, b, edgeSamples);
+
+      if (isNearWhite || isNearBlackFrame || dEdge < 34) {
+        next[p + 3] = 0;
+        removedCount++;
+      }
+    }
+  }
+
+  return { nextData: next, removedCount };
+}
+
+/**
+ * Automatically detects and removes horizontal & vertical grid divider lines and outer frame lines.
+ */
+export function removeGridLines(
+  workingData: Uint8ClampedArray,
+  originalData: Uint8ClampedArray,
+  width: number,
+  height: number,
+  options: {
+    sensitivity: number; // 10..100
+    maxLineWidth: number; // 1..12
+    removeOuterFrame: boolean;
+    borderThickness: number;
+  }
+): { nextData: Uint8ClampedArray; removedCount: number } {
+  const next = new Uint8ClampedArray(workingData);
+  const total = width * height;
+  const toErase = new Uint8Array(total);
+  const maxThick = Math.max(1, Math.min(14, Math.round(options.maxLineWidth)));
+  const sens = Math.max(10, Math.min(100, options.sensitivity));
+  const colorTol = 18 + (sens / 100) * 44; // ~22..62
+  const minSpanRatio = 0.62 - (sens / 100) * 0.34; // ~0.58 down to ~0.28
+
+  // Helper: check if a pixel at (x,y) is isolated vertically (transparent above and below within maxThick)
+  const isFloatingHorizontalPixel = (x: number, y: number): boolean => {
+    let transAbove = false;
+    let transBelow = false;
+    for (let d = 1; d <= maxThick; d++) {
+      if (y - d < 0 || next[((y - d) * width + x) * 4 + 3] < 25) {
+        transAbove = true;
+        break;
+      }
+    }
+    for (let d = 1; d <= maxThick; d++) {
+      if (y + d >= height || next[((y + d) * width + x) * 4 + 3] < 25) {
+        transBelow = true;
+        break;
+      }
+    }
+    return transAbove && transBelow;
+  };
+
+  // Helper: check if a pixel at (x,y) is isolated horizontally (transparent left and right within maxThick)
+  const isFloatingVerticalPixel = (x: number, y: number): boolean => {
+    let transLeft = false;
+    let transRight = false;
+    for (let d = 1; d <= maxThick; d++) {
+      if (x - d < 0 || next[(y * width + (x - d)) * 4 + 3] < 25) {
+        transLeft = true;
+        break;
+      }
+    }
+    for (let d = 1; d <= maxThick; d++) {
+      if (x + d >= width || next[(y * width + (x + d)) * 4 + 3] < 25) {
+        transRight = true;
+        break;
+      }
+    }
+    return transLeft && transRight;
+  };
+
+  // 1. Detect Horizontal Grid Lines
+  for (let y = 0; y < height; y++) {
+    let opaqueCount = 0;
+    let floatingCount = 0;
+    const rowColors: Array<[number, number, number]> = [];
+
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const p = idx * 4;
+      if (next[p + 3] > 20) {
+        opaqueCount++;
+        if (isFloatingHorizontalPixel(x, y)) {
+          floatingCount++;
+        }
+        if (x % 4 === 0) {
+          rowColors.push([originalData[p], originalData[p + 1], originalData[p + 2]]);
+        }
+      }
+    }
+
+    if (opaqueCount === 0) continue;
+
+    // Case A: Thin horizontal line floating across transparent areas (common after background removal!)
+    if (floatingCount >= Math.max(8, width * 0.08) && floatingCount / opaqueCount >= 0.42) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (next[idx * 4 + 3] > 0 && isFloatingHorizontalPixel(x, y)) {
+          toErase[idx] = 1;
+        }
+      }
+      continue;
+    }
+
+    // Case B: Continuous straight line spanning across the image (before or after BG removal)
+    if (opaqueCount >= width * minSpanRatio && rowColors.length >= 4) {
+      // Find mode/best representative color in this row
+      let bestColor = rowColors[0];
+      let bestHits = 0;
+      const stepCheck = Math.max(1, Math.floor(rowColors.length / 18));
+      for (let i = 0; i < rowColors.length; i += stepCheck) {
+        const c = rowColors[i];
+        let hits = 0;
+        for (let j = 0; j < rowColors.length; j++) {
+          if (colorDistance(c[0], c[1], c[2], rowColors[j][0], rowColors[j][1], rowColors[j][2]) <= colorTol) {
+            hits++;
+          }
+        }
+        if (hits > bestHits) {
+          bestHits = hits;
+          bestColor = c;
+        }
+      }
+
+      const uniformRatio = bestHits / rowColors.length;
+      if (uniformRatio >= Math.max(0.45, minSpanRatio)) {
+        // Verify it's a thin line (doesn't stay identical for > maxThick*2 rows away, OR is on outer edge)
+        const isEdgeZone = y < maxThick || y >= height - maxThick;
+        let differsOutsideBand = isEdgeZone;
+        if (!isEdgeZone) {
+          const checkAboveY = Math.max(0, y - maxThick - 1);
+          const checkBelowY = Math.min(height - 1, y + maxThick + 1);
+          let diffCount = 0;
+          let sampleTotal = 0;
+          for (let x = 0; x < width; x += 12) {
+            sampleTotal++;
+            const pa = (checkAboveY * width + x) * 4;
+            const pb = (checkBelowY * width + x) * 4;
+            const dA =
+              next[pa + 3] < 20
+                ? 100
+                : colorDistance(
+                    bestColor[0],
+                    bestColor[1],
+                    bestColor[2],
+                    originalData[pa],
+                    originalData[pa + 1],
+                    originalData[pa + 2]
+                  );
+            const dB =
+              next[pb + 3] < 20
+                ? 100
+                : colorDistance(
+                    bestColor[0],
+                    bestColor[1],
+                    bestColor[2],
+                    originalData[pb],
+                    originalData[pb + 1],
+                    originalData[pb + 2]
+                  );
+            if (dA > colorTol * 0.7 && dB > colorTol * 0.7) {
+              diffCount++;
+            }
+          }
+          if (sampleTotal > 0 && diffCount / sampleTotal >= 0.45) {
+            differsOutsideBand = true;
+          }
+        }
+
+        if (differsOutsideBand) {
+          for (let x = 0; x < width; x++) {
+            const idx = y * width + x;
+            const p = idx * 4;
+            if (next[p + 3] > 0) {
+              const d = colorDistance(
+                bestColor[0],
+                bestColor[1],
+                bestColor[2],
+                originalData[p],
+                originalData[p + 1],
+                originalData[p + 2]
+              );
+              if (d <= colorTol * 1.15 || isFloatingHorizontalPixel(x, y)) {
+                toErase[idx] = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Detect Vertical Grid Lines
+  for (let x = 0; x < width; x++) {
+    let opaqueCount = 0;
+    let floatingCount = 0;
+    const colColors: Array<[number, number, number]> = [];
+
+    for (let y = 0; y < height; y++) {
+      const idx = y * width + x;
+      const p = idx * 4;
+      if (next[p + 3] > 20) {
+        opaqueCount++;
+        if (isFloatingVerticalPixel(x, y)) {
+          floatingCount++;
+        }
+        if (y % 4 === 0) {
+          colColors.push([originalData[p], originalData[p + 1], originalData[p + 2]]);
+        }
+      }
+    }
+
+    if (opaqueCount === 0) continue;
+
+    if (floatingCount >= Math.max(8, height * 0.08) && floatingCount / opaqueCount >= 0.42) {
+      for (let y = 0; y < height; y++) {
+        const idx = y * width + x;
+        if (next[idx * 4 + 3] > 0 && isFloatingVerticalPixel(x, y)) {
+          toErase[idx] = 1;
+        }
+      }
+      continue;
+    }
+
+    if (opaqueCount >= height * minSpanRatio && colColors.length >= 4) {
+      let bestColor = colColors[0];
+      let bestHits = 0;
+      const stepCheck = Math.max(1, Math.floor(colColors.length / 18));
+      for (let i = 0; i < colColors.length; i += stepCheck) {
+        const c = colColors[i];
+        let hits = 0;
+        for (let j = 0; j < colColors.length; j++) {
+          if (colorDistance(c[0], c[1], c[2], colColors[j][0], colColors[j][1], colColors[j][2]) <= colorTol) {
+            hits++;
+          }
+        }
+        if (hits > bestHits) {
+          bestHits = hits;
+          bestColor = c;
+        }
+      }
+
+      const uniformRatio = bestHits / colColors.length;
+      if (uniformRatio >= Math.max(0.45, minSpanRatio)) {
+        const isEdgeZone = x < maxThick || x >= width - maxThick;
+        let differsOutsideBand = isEdgeZone;
+        if (!isEdgeZone) {
+          const checkLeftX = Math.max(0, x - maxThick - 1);
+          const checkRightX = Math.min(width - 1, x + maxThick + 1);
+          let diffCount = 0;
+          let sampleTotal = 0;
+          for (let y = 0; y < height; y += 12) {
+            sampleTotal++;
+            const pl = (y * width + checkLeftX) * 4;
+            const pr = (y * width + checkRightX) * 4;
+            const dL =
+              next[pl + 3] < 20
+                ? 100
+                : colorDistance(
+                    bestColor[0],
+                    bestColor[1],
+                    bestColor[2],
+                    originalData[pl],
+                    originalData[pl + 1],
+                    originalData[pl + 2]
+                  );
+            const dR =
+              next[pr + 3] < 20
+                ? 100
+                : colorDistance(
+                    bestColor[0],
+                    bestColor[1],
+                    bestColor[2],
+                    originalData[pr],
+                    originalData[pr + 1],
+                    originalData[pr + 2]
+                  );
+            if (dL > colorTol * 0.7 && dR > colorTol * 0.7) {
+              diffCount++;
+            }
+          }
+          if (sampleTotal > 0 && diffCount / sampleTotal >= 0.45) {
+            differsOutsideBand = true;
+          }
+        }
+
+        if (differsOutsideBand) {
+          for (let y = 0; y < height; y++) {
+            const idx = y * width + x;
+            const p = idx * 4;
+            if (next[p + 3] > 0) {
+              const d = colorDistance(
+                bestColor[0],
+                bestColor[1],
+                bestColor[2],
+                originalData[p],
+                originalData[p + 1],
+                originalData[p + 2]
+              );
+              if (d <= colorTol * 1.15 || isFloatingVerticalPixel(x, y)) {
+                toErase[idx] = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let removedCount = 0;
+  for (let i = 0; i < total; i++) {
+    if (toErase[i] && next[i * 4 + 3] > 0) {
+      next[i * 4 + 3] = 0;
+      removedCount++;
+    }
+  }
+
+  // Clean 1px anti-aliased fringe along erased grid lines that sit next to transparent space
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const p = idx * 4;
+      if (next[p + 3] === 0) continue;
+      // If pixel was immediately adjacent to a detected grid line AND is isolated from solid character
+      let adjLine = false;
+      let solidNeighbors = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= width || (dx === 0 && dy === 0)) continue;
+          const nIdx = ny * width + nx;
+          if (toErase[nIdx]) adjLine = true;
+          if (next[nIdx * 4 + 3] > 200) solidNeighbors++;
+        }
+      }
+      if (adjLine && solidNeighbors <= 2) {
+        next[p + 3] = 0;
+        removedCount++;
+      }
+    }
+  }
+
+  if (options.removeOuterFrame) {
+    const borderRes = removeOuterBorderFrame(
+      next,
+      originalData,
+      width,
+      height,
+      options.borderThickness,
+      false
+    );
+    removedCount += borderRes.removedCount;
+    return { nextData: borderRes.nextData, removedCount };
+  }
+
+  return { nextData: next, removedCount };
+}
+
+/**
+ * Manual Box/Rectangle Eraser: sets alpha = 0 for all pixels inside the dragged rectangle.
+ */
+export function eraseRectRegion(
+  workingData: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number
+): Uint8ClampedArray {
+  const next = new Uint8ClampedArray(workingData);
+  const minX = Math.max(0, Math.min(x0, x1));
+  const maxX = Math.min(width - 1, Math.max(x0, x1));
+  const minY = Math.max(0, Math.min(y0, y1));
+  const maxY = Math.min(height - 1, Math.max(y0, y1));
+
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      next[(y * width + x) * 4 + 3] = 0;
+    }
+  }
+  return next;
+}
+
+/**
+ * Manual Freehand Lasso Polygon Eraser: sets alpha = 0 for all pixels inside drawn polygon.
+ */
+export function eraseLassoPolygon(
+  workingData: Uint8ClampedArray,
+  width: number,
+  height: number,
+  points: Array<{ x: number; y: number }>
+): Uint8ClampedArray {
+  const next = new Uint8ClampedArray(workingData);
+  if (points.length < 3) return next;
+
+  let minX = width - 1;
+  let maxX = 0;
+  let minY = height - 1;
+  let maxY = 0;
+  for (const pt of points) {
+    if (pt.x < minX) minX = pt.x;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+  minX = Math.max(0, Math.floor(minX));
+  maxX = Math.min(width - 1, Math.ceil(maxX));
+  minY = Math.max(0, Math.floor(minY));
+  maxY = Math.min(height - 1, Math.ceil(maxY));
+
+  const n = points.length;
+  for (let y = minY; y <= maxY; y++) {
+    // Ray-casting intersections for scanline y + 0.5
+    const py = y + 0.5;
+    const intersections: number[] = [];
+    for (let i = 0, j = n - 1; i < n; j = i++) {
+      const yi = points[i].y;
+      const yj = points[j].y;
+      if ((yi > py) !== (yj > py)) {
+        const xi = points[i].x;
+        const xj = points[j].x;
+        const ix = xi + ((py - yi) * (xj - xi)) / (yj - yi);
+        intersections.push(ix);
+      }
+    }
+    intersections.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < intersections.length; k += 2) {
+      const startX = Math.max(minX, Math.ceil(intersections[k]));
+      const endX = Math.min(maxX, Math.floor(intersections[k + 1]));
+      for (let x = startX; x <= endX; x++) {
+        next[(y * width + x) * 4 + 3] = 0;
+      }
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Smooth brush stroke (Eraser or Restore) with Hardness & optional Smart Edge protection.
  */
 export function applyBrushStroke(
   workingData: Uint8ClampedArray,
@@ -404,7 +979,6 @@ export function applyBrushStroke(
   const stepSize = Math.max(1, radius * 0.25);
   const steps = Math.max(1, Math.ceil(dist / stepSize));
 
-  // Track max brush alpha influence per pixel during this stroke segment
   for (let s = 0; s <= steps; s++) {
     const cx = x0 + (dx * s) / steps;
     const cy = y0 + (dy * s) / steps;
@@ -432,20 +1006,24 @@ export function applyBrushStroke(
         const idx = y * width + x;
         const p = idx * 4;
 
-        // Smart Edge: protect contrasting 2D character lineart/regions from accidental bleed
         if (settings.smartEdge && anchorColor) {
           const origR = originalData[p];
           const origG = originalData[p + 1];
           const origB = originalData[p + 2];
-          const cDist = colorDistance(origR, origG, origB, anchorColor[0], anchorColor[1], anchorColor[2]);
+          const cDist = colorDistance(
+            origR,
+            origG,
+            origB,
+            anchorColor[0],
+            anchorColor[1],
+            anchorColor[2]
+          );
 
           if (mode === "erase") {
-            // Stop erasing if pixel color differs significantly OR sits on strong lineart border
             if (cDist > 42 || (edgeMap[idx] > 0.3 && cDist > 22)) {
               continue;
             }
           } else {
-            // Restore mode with Smart Edge: resist restoring pixels that are clearly far background behind a lineart edge
             if (edgeMap[idx] > 0.35 && cDist > 68) {
               continue;
             }
@@ -458,7 +1036,6 @@ export function applyBrushStroke(
             next[p + 3] = targetAlpha;
           }
         } else {
-          // Restore original RGB + push alpha toward original alpha
           const origA = originalData[p + 3];
           const blendedAlpha = Math.round(next[p + 3] + (origA - next[p + 3]) * strength);
           if (blendedAlpha > next[p + 3]) {
@@ -467,7 +1044,6 @@ export function applyBrushStroke(
             next[p + 2] = originalData[p + 2];
             next[p + 3] = blendedAlpha;
           } else if (next[p + 3] > 0) {
-            // Also restore clean RGB if alpha is already there
             next[p] = originalData[p];
             next[p + 1] = originalData[p + 1];
             next[p + 2] = originalData[p + 2];
@@ -480,9 +1056,6 @@ export function applyBrushStroke(
   return next;
 }
 
-/**
- * Min-Heap for fast Competitive Geodesic Fast Marching segmentation.
- */
 class MinHeap {
   private heapIdx: Int32Array;
   private heapDist: Float32Array;
@@ -569,12 +1142,6 @@ function minColorDistToPalette(
   return minD;
 }
 
-/**
- * AI-guided pixel-exact background removal.
- * Uses Gemini Vision spatial seeds (foregroundPoints, backgroundPoints, subjectBox, dominantBackgroundColors)
- * combined with Edge-Aware Flood Fill (for solid/gradient backdrops) or Competitive Geodesic Matting
- * (for complex/textured backdrops), preserving 100% original character pixels.
- */
 export function applyAiSubjectCutout(
   originalData: Uint8ClampedArray,
   edgeMap: Float32Array,
@@ -592,7 +1159,6 @@ export function applyAiSubjectCutout(
     .filter((c): c is [number, number, number] => c !== null);
   const bgColors = [...bgSampledColors, ...parsedHexColors];
 
-  // Build foreground protection map around AI foregroundPoints so inner highlights/white clothes stay safe
   const fgProtect = new Uint8Array(total);
   const protectRadius = Math.max(5, Math.round(Math.min(width, height) * 0.014));
   for (const pt of analysis.foregroundPoints) {
@@ -611,24 +1177,20 @@ export function applyAiSubjectCutout(
     }
   }
 
-  // Fast Path: Solid or clean gradient background -> Multi-Seed Edge-Aware Flood Fill
   if (analysis.backgroundType === "solid" || analysis.backgroundType === "gradient") {
     const visited = new Uint8Array(total);
     const removed = new Uint8Array(total);
     const queue = new Int32Array(total);
-    const seedColorIdx = new Int16Array(total);
-    seedColorIdx.fill(-1);
 
     let head = 0;
     let tail = 0;
 
-    // Seed image borders + all AI backgroundPoints (which include enclosed gaps!)
     const seedIndices: number[] = [];
-    for (let x = 0; x < width; x += 4) {
+    for (let x = 0; x < width; x += 2) {
       seedIndices.push(x);
       seedIndices.push((height - 1) * width + x);
     }
-    for (let y = 0; y < height; y += 4) {
+    for (let y = 0; y < height; y += 2) {
       seedIndices.push(y * width);
       seedIndices.push(y * width + (width - 1));
     }
@@ -641,13 +1203,18 @@ export function applyAiSubjectCutout(
       }
     }
 
-    const tol = analysis.backgroundType === "solid" ? 36 : 46;
+    const tol = analysis.backgroundType === "solid" ? 38 : 48;
 
     for (const sIdx of seedIndices) {
       if (visited[sIdx] || fgProtect[sIdx]) continue;
       const sp = sIdx * 4;
-      const dBg = minColorDistToPalette(originalData[sp], originalData[sp + 1], originalData[sp + 2], bgColors);
-      if (dBg <= tol * 1.15) {
+      const dBg = minColorDistToPalette(
+        originalData[sp],
+        originalData[sp + 1],
+        originalData[sp + 2],
+        bgColors
+      );
+      if (dBg <= tol * 1.2) {
         visited[sIdx] = 1;
         queue[tail++] = sIdx;
       }
@@ -665,7 +1232,6 @@ export function applyAiSubjectCutout(
       const dBg = minColorDistToPalette(r, g, b, bgColors);
       if (dBg > tol) continue;
 
-      // Protect character if color is much closer to a foreground sample AND crosses an edge
       if (edgeMap[idx] > 0.34) {
         const dFg = minColorDistToPalette(r, g, b, fgColors);
         if (dFg + 10 < dBg) continue;
@@ -678,10 +1244,16 @@ export function applyAiSubjectCutout(
 
       const pushNeighbor = (n: number) => {
         if (!visited[n] && !fgProtect[n]) {
-          // For gradient backgrounds, also check smooth local continuity
           const np = n * 4;
-          const localDiff = colorDistance(r, g, b, originalData[np], originalData[np + 1], originalData[np + 2]);
-          if (localDiff <= (analysis.backgroundType === "gradient" ? 26 : 36)) {
+          const localDiff = colorDistance(
+            r,
+            g,
+            b,
+            originalData[np],
+            originalData[np + 1],
+            originalData[np + 2]
+          );
+          if (localDiff <= (analysis.backgroundType === "gradient" ? 28 : 38)) {
             visited[n] = 1;
             queue[tail++] = n;
           }
@@ -698,15 +1270,14 @@ export function applyAiSubjectCutout(
       if (removed[i]) next[i * 4 + 3] = 0;
     }
 
-    // Soften 1px anti-aliased fringe & decontaminate spill
+    cleanOuterPerimeterWhiteFrameInPlace(next, width, height);
+
     if (bgColors.length > 0) {
       decontaminateBoundaryInPlace(next, width, height, bgColors[0]);
     }
     return next;
   }
 
-  // Complex / Textured Background Path:
-  // Multi-Source Competitive Geodesic Fast Marching on working grid + Guided Edge-Snapping Upsample
   const maxGridSide = 380;
   const scale = Math.min(1, maxGridSide / Math.max(width, height));
   const gw = Math.max(32, Math.round(width * scale));
@@ -737,13 +1308,11 @@ export function applyAiSubjectCutout(
   const bgHeap = new MinHeap(gTotal * 2);
   const fgHeap = new MinHeap(gTotal * 2);
 
-  // Box bounds in grid coordinates
   const boxYmin = Math.max(0, Math.floor((analysis.subjectBox.ymin / 1000) * gh));
   const boxXmin = Math.max(0, Math.floor((analysis.subjectBox.xmin / 1000) * gw));
   const boxYmax = Math.min(gh - 1, Math.ceil((analysis.subjectBox.ymax / 1000) * gh));
   const boxXmax = Math.min(gw - 1, Math.ceil((analysis.subjectBox.xmax / 1000) * gw));
 
-  // Seed background from borders outside subjectBox + AI backgroundPoints
   for (let gy = 0; gy < gh; gy++) {
     for (let gx = 0; gx < gw; gx++) {
       const gi = gy * gw + gx;
@@ -765,7 +1334,6 @@ export function applyAiSubjectCutout(
     bgHeap.push(gi, 0);
   }
 
-  // Seed foreground from AI foregroundPoints
   for (const pt of analysis.foregroundPoints) {
     const gx = Math.max(0, Math.min(gw - 1, Math.round((pt.x / 1000) * (gw - 1))));
     const gy = Math.max(0, Math.min(gh - 1, Math.round((pt.y / 1000) * (gh - 1))));
@@ -807,7 +1375,6 @@ export function applyAiSubjectCutout(
 
         const cDiff = colorDistance(ur, ug, ub, vr, vg, vb);
         const edgeBarrier = gEdge[v] * edgeWeight;
-        // Color prior: slightly penalize moving into regions matching the opposing palette
         const dOwn = minColorDistToPalette(vr, vg, vb, ownPalette);
         const dOther = minColorDistToPalette(vr, vg, vb, otherPalette);
         const priorPenalty = dOwn > dOther + 12 ? 4.5 : 0.4;
@@ -825,7 +1392,6 @@ export function applyAiSubjectCutout(
   runDijkstra(bgHeap, distBg, bgColors, fgColors);
   runDijkstra(fgHeap, distFg, fgColors, bgColors);
 
-  // Compute soft probability matte on grid: 1 = foreground, 0 = background
   const gAlpha = new Float32Array(gTotal);
   for (let i = 0; i < gTotal; i++) {
     const db = distBg[i];
@@ -835,13 +1401,11 @@ export function applyAiSubjectCutout(
     } else if (db + 2.5 < df) {
       gAlpha[i] = 0;
     } else {
-      // Smooth boundary transition
       const ratio = db / (db + df + 1e-5);
       gAlpha[i] = Math.max(0, Math.min(1, (ratio - 0.44) / 0.12));
     }
   }
 
-  // Upsample grid alpha to full resolution using edge-guided bilinear sampling
   for (let y = 0; y < height; y++) {
     const gyF = (y / height) * (gh - 1);
     const gy0 = Math.floor(gyF);
@@ -868,7 +1432,6 @@ export function applyAiSubjectCutout(
         a01 * (1 - tx) * ty +
         a11 * tx * ty;
 
-      // Crisp 2D threshold while retaining subtle anti-aliasing on exact outline edge
       let finalAlpha = 255;
       if (interp < 0.25) {
         finalAlpha = 0;
@@ -878,6 +1441,8 @@ export function applyAiSubjectCutout(
       next[idx * 4 + 3] = finalAlpha;
     }
   }
+
+  cleanOuterPerimeterWhiteFrameInPlace(next, width, height);
 
   if (bgColors.length > 0) {
     decontaminateBoundaryInPlace(next, width, height, bgColors[0]);
@@ -916,7 +1481,6 @@ export async function exportTransparentPng(
       }
     }
     if (maxX < minX || maxY < minY) {
-      // Everything erased: fallback to 1x1 transparent or full frame
       minX = 0;
       minY = 0;
       maxX = width - 1;

@@ -4,9 +4,11 @@ import {
   Eraser,
   Hand,
   Image as ImageIcon,
+  Lasso,
   Paintbrush,
   Redo2,
   RotateCcw,
+  SquareDashed,
   Undo2,
   Upload,
   Wand2,
@@ -17,6 +19,7 @@ import { SAMPLE_PRESETS } from "./constants/samples";
 import type {
   AiSegmentAnalysis,
   BrushSettings,
+  GridAndBorderSettings,
   ImageDocument,
   PickedColorInfo,
   PreviewBackground,
@@ -30,9 +33,13 @@ import {
   computeEdgeMap,
   computeOpaqueCoverage,
   defringeAlphaEdge,
+  eraseLassoPolygon,
+  eraseRectRegion,
   erodeAlphaEdge,
   exportTransparentPng,
   magicWandRemove,
+  removeGridLines,
+  removeOuterBorderFrame,
   rgbToHex,
 } from "./utils/imageProcessing";
 
@@ -59,11 +66,19 @@ export default function App() {
     defringeOnCut: true,
   });
 
+  // Default smartEdge = false so manual brush erasing works 100% freely everywhere by default
   const [brushSettings, setBrushSettings] = useState<BrushSettings>({
     size: 28,
-    hardness: 90,
-    smartEdge: true,
+    hardness: 95,
+    smartEdge: false,
     xrayRestore: true,
+  });
+
+  const [gridBorderSettings, setGridBorderSettings] = useState<GridAndBorderSettings>({
+    borderThickness: 4,
+    forceOuterBorder: true,
+    gridSensitivity: 65,
+    maxGridLineWidth: 6,
   });
 
   const [lastPickedColor, setLastPickedColor] = useState<PickedColorInfo | null>(null);
@@ -90,7 +105,6 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Close sample menu when clicking outside
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       if (sampleMenuRef.current && !sampleMenuRef.current.contains(e.target as Node)) {
@@ -154,7 +168,6 @@ export default function App() {
     setShowOriginal(false);
     setPan({ x: 0, y: 0 });
 
-    // Auto-fit initial zoom nicely for typical desktop viewport
     const fitEst = Math.min(720 / width, 640 / height, 1);
     setZoom(Math.max(0.15, Math.round(fitEst * 100) / 100));
   }, []);
@@ -218,7 +231,6 @@ export default function App() {
     showToast("Đã khôi phục toàn bộ ảnh gốc ban đầu.");
   }, [commitWorkingData, doc, showToast]);
 
-  // Magic Wand Click
   const runWandAt = useCallback(
     (x: number, y: number) => {
       if (!doc) return;
@@ -243,7 +255,6 @@ export default function App() {
     [commitWorkingData, doc, wandSettings]
   );
 
-  // Brush Stroke Handlers
   const handleBrushStart = useCallback(
     (x: number, y: number) => {
       if (!doc || (tool !== "erase" && tool !== "restore")) return;
@@ -308,7 +319,64 @@ export default function App() {
     brushDirtyRef.current = false;
   }, [commitWorkingData]);
 
-  // AI Subject Cutout via server-side Gemini 4 Hydrogen
+  const handleBoxErase = useCallback(
+    (x0: number, y0: number, x1: number, y1: number) => {
+      if (!doc) return;
+      const next = eraseRectRegion(doc.workingData, doc.width, doc.height, x0, y0, x1, y1);
+      commitWorkingData(next);
+    },
+    [commitWorkingData, doc]
+  );
+
+  const handleLassoErase = useCallback(
+    (points: Array<{ x: number; y: number }>) => {
+      if (!doc) return;
+      const next = eraseLassoPolygon(doc.workingData, doc.width, doc.height, points);
+      commitWorkingData(next);
+    },
+    [commitWorkingData, doc]
+  );
+
+  const handleRemoveOuterBorder = useCallback(() => {
+    if (!doc) return;
+    const { nextData, removedCount } = removeOuterBorderFrame(
+      doc.workingData,
+      doc.originalData,
+      doc.width,
+      doc.height,
+      gridBorderSettings.borderThickness,
+      gridBorderSettings.forceOuterBorder
+    );
+    commitWorkingData(nextData);
+    showToast(
+      removedCount > 0
+        ? `Đã xóa sạch viền khung ngoài (${removedCount.toLocaleString()} px).`
+        : "Không phát hiện viền khung ngoài còn sót."
+    );
+  }, [commitWorkingData, doc, gridBorderSettings, showToast]);
+
+  const handleRemoveGridLines = useCallback(() => {
+    if (!doc) return;
+    const { nextData, removedCount } = removeGridLines(
+      doc.workingData,
+      doc.originalData,
+      doc.width,
+      doc.height,
+      {
+        sensitivity: gridBorderSettings.gridSensitivity,
+        maxLineWidth: gridBorderSettings.maxGridLineWidth,
+        removeOuterFrame: true,
+        borderThickness: gridBorderSettings.borderThickness,
+      }
+    );
+    commitWorkingData(nextData);
+    showToast(
+      removedCount > 0
+        ? `Đã xóa sạch đường kẻ chia ô & viền ngoài (${removedCount.toLocaleString()} px).`
+        : "Không tìm thấy đường kẻ chia ô rõ ràng. Thử tăng độ nhạy hoặc dùng Khung xóa/Cọ tẩy."
+    );
+  }, [commitWorkingData, doc, gridBorderSettings, showToast]);
+
   const handleRunAiCutout = useCallback(async () => {
     if (!doc || isProcessingAi) return;
     setIsProcessingAi(true);
@@ -316,7 +384,6 @@ export default function App() {
     setAiMessage(null);
 
     try {
-      // Prepare compact analysis PNG/JPEG up to 1024px
       const maxSend = 1024;
       const scale = Math.min(1, maxSend / Math.max(doc.width, doc.height));
       const sw = Math.max(1, Math.round(doc.width * scale));
@@ -369,7 +436,10 @@ export default function App() {
         payload.analysis
       );
       commitWorkingData(nextData);
-      setAiMessage(payload.analysis.summary || "Đã tách chủ thể tự động. Bạn có thể tinh chỉnh thêm bằng Tẩy/Khôi phục.");
+      setAiMessage(
+        payload.analysis.summary ||
+          "Đã tách chủ thể tự động. Bạn có thể tinh chỉnh thêm bằng Tẩy/Khôi phục."
+      );
     } catch (err) {
       setAiError(err instanceof Error ? err.message : "Lỗi tách nền AI.");
     } finally {
@@ -415,7 +485,6 @@ export default function App() {
     }
   }, [doc, showToast, trimOnExport]);
 
-  // Global keyboard shortcuts & clipboard paste
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
@@ -446,6 +515,12 @@ export default function App() {
           break;
         case "e":
           setTool("erase");
+          break;
+        case "b":
+          setTool("box-erase");
+          break;
+        case "l":
+          setTool("lasso-erase");
           break;
         case "r":
           setTool("restore");
@@ -504,7 +579,9 @@ export default function App() {
     icon: React.ReactNode;
   }> = [
     { id: "wand", label: "Tách màu", shortcut: "W", icon: <Wand2 className="w-4 h-4" /> },
-    { id: "erase", label: "Cọ Tẩy", shortcut: "E", icon: <Eraser className="w-4 h-4" /> },
+    { id: "erase", label: "Cọ tẩy", shortcut: "E", icon: <Eraser className="w-4 h-4" /> },
+    { id: "box-erase", label: "Khung xóa", shortcut: "B", icon: <SquareDashed className="w-4 h-4" /> },
+    { id: "lasso-erase", label: "Lasso", shortcut: "L", icon: <Lasso className="w-4 h-4" /> },
     { id: "restore", label: "Khôi phục", shortcut: "R", icon: <Paintbrush className="w-4 h-4" /> },
     { id: "pan", label: "Di chuyển", shortcut: "H", icon: <Hand className="w-4 h-4" /> },
   ];
@@ -523,14 +600,12 @@ export default function App() {
         }}
       />
 
-      {/* Top Bar (Strict 3-zone contract) */}
+      {/* Top Bar */}
       <header className="h-14 shrink-0 px-5 border-b border-[#232A36] bg-[#12161F] flex items-center justify-between gap-8 z-30">
-        {/* Zone 1: Single-line Brand Wordmark */}
         <div className="text-base font-bold tracking-tight text-[#F0F6FC] font-display whitespace-nowrap shrink-0">
           SpriteCut Studio
         </div>
 
-        {/* Zone 2: Clean Single-line File & History Links */}
         <nav className="flex items-center gap-5 text-sm font-medium text-[#8B949E]">
           <button
             type="button"
@@ -612,7 +687,6 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Zone 3: 1 Primary Action */}
         <div className="shrink-0">
           <button
             type="button"
@@ -633,6 +707,7 @@ export default function App() {
           {toolItems.map((item) => {
             const active = tool === item.id;
             const isRestore = item.id === "restore";
+            const isManualAreaErase = item.id === "box-erase" || item.id === "lasso-erase";
             return (
               <button
                 key={item.id}
@@ -643,6 +718,8 @@ export default function App() {
                   active
                     ? isRestore
                       ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40"
+                      : isManualAreaErase
+                      ? "bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/40"
                       : "bg-sky-500/15 text-sky-300 ring-1 ring-sky-400/40"
                     : "text-[#8B949E] hover:text-[#E6EDF3] hover:bg-[#1B212D]"
                 }`}
@@ -674,6 +751,8 @@ export default function App() {
           onBrushStart={handleBrushStart}
           onBrushMove={handleBrushMove}
           onBrushEnd={handleBrushEnd}
+          onBoxErase={handleBoxErase}
+          onLassoErase={handleLassoErase}
           onUploadFile={handleUploadFile}
           samples={SAMPLE_PRESETS}
           onSelectSample={handleSelectSample}
@@ -697,6 +776,12 @@ export default function App() {
           onUpdateBrushSettings={(patch) =>
             setBrushSettings((prev) => ({ ...prev, ...patch }))
           }
+          gridBorderSettings={gridBorderSettings}
+          onUpdateGridBorderSettings={(patch) =>
+            setGridBorderSettings((prev) => ({ ...prev, ...patch }))
+          }
+          onRemoveOuterBorder={handleRemoveOuterBorder}
+          onRemoveGridLines={handleRemoveGridLines}
           onRunAiCutout={handleRunAiCutout}
           isProcessingAi={isProcessingAi}
           aiMessage={aiMessage}
@@ -712,7 +797,7 @@ export default function App() {
 
       {/* Transient Feedback Toast */}
       {toast && (
-        <div className="fixed bottom-16 right-84 z-50 px-4 py-2 rounded-lg bg-[#161B24] border border-[#2A3343] text-xs font-medium text-[#F0F6FC] shadow-xl">
+        <div className="fixed bottom-16 right-[348px] z-50 px-4 py-2 rounded-lg bg-[#161B24] border border-[#2A3343] text-xs font-medium text-[#F0F6FC] shadow-xl">
           {toast}
         </div>
       )}

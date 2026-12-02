@@ -1,4 +1,10 @@
-export type ToolMode = "wand" | "erase" | "restore" | "pan";
+export type ToolMode =
+  | "wand"
+  | "erase"
+  | "box-erase"
+  | "lasso-erase"
+  | "restore"
+  | "pan";
 
 export type PreviewBackground =
   | "checker"
@@ -23,6 +29,13 @@ export interface WandSettings {
   feather: number; // 0..3 px
   smartOutlineLock: boolean;
   defringeOnCut: boolean;
+}
+
+export interface GridAndBorderSettings {
+  borderThickness: number; // 1..24 px
+  forceOuterBorder: boolean; // unconditionally strip outer N px frame
+  gridSensitivity: number; // 10..100
+  maxGridLineWidth: number; // 1..12 px
 }
 
 export interface SamplePreset {

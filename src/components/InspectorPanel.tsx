@@ -2,14 +2,19 @@ import React from "react";
 import {
   Download,
   Eraser,
+  Frame,
+  Grid3x3,
+  Lasso,
   Paintbrush,
   Scissors,
   Sliders,
   Sparkles,
+  SquareDashed,
   Wand2,
 } from "lucide-react";
 import type {
   BrushSettings,
+  GridAndBorderSettings,
   ImageDocument,
   PickedColorInfo,
   ToolMode,
@@ -26,6 +31,10 @@ interface InspectorPanelProps {
   onReapplyLastWand: () => void;
   brushSettings: BrushSettings;
   onUpdateBrushSettings: (patch: Partial<BrushSettings>) => void;
+  gridBorderSettings: GridAndBorderSettings;
+  onUpdateGridBorderSettings: (patch: Partial<GridAndBorderSettings>) => void;
+  onRemoveOuterBorder: () => void;
+  onRemoveGridLines: () => void;
   onRunAiCutout: () => void;
   isProcessingAi: boolean;
   aiMessage: string | null;
@@ -48,6 +57,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   onReapplyLastWand,
   brushSettings,
   onUpdateBrushSettings,
+  gridBorderSettings,
+  onUpdateGridBorderSettings,
+  onRemoveOuterBorder,
+  onRemoveGridLines,
   onRunAiCutout,
   isProcessingAi,
   aiMessage,
@@ -62,7 +75,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   const disabled = !doc || isProcessingAi;
 
   return (
-    <aside className="w-[320px] shrink-0 bg-[#12161F] border-l border-[#232A36] flex flex-col h-full overflow-y-auto studio-scroll">
+    <aside className="w-[330px] shrink-0 bg-[#12161F] border-l border-[#232A36] flex flex-col h-full overflow-y-auto studio-scroll">
       {/* Section 1: Auto Removal */}
       <section className="p-4 border-b border-[#232A36]">
         <div className="flex items-center justify-between mb-3">
@@ -70,7 +83,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           <span className="text-xs text-[#6E7681]">AI · Magic Wand</span>
         </div>
 
-        {/* AI Subject Cutout */}
         <button
           type="button"
           disabled={disabled}
@@ -89,8 +101,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         )}
 
         {/* Color / Magic Wand Controls */}
-        <div className="mt-5 pt-4 border-t border-[#1E2531]">
-          <div className="flex items-center justify-between mb-3">
+        <div className="mt-4 pt-4 border-t border-[#1E2531]">
+          <div className="flex items-center justify-between mb-2.5">
             <button
               type="button"
               disabled={!doc}
@@ -113,16 +125,10 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             )}
           </div>
 
-          <p className="text-xs text-[#8B949E] mb-3 leading-relaxed">
-            Chọn công cụ <strong className="text-[#C9D1D9] font-medium">Tách màu</strong> rồi click
-            trực tiếp lên vùng nền cần xóa.
-          </p>
-
-          {/* Tolerance */}
-          <div className="mb-3.5">
-            <div className="flex items-center justify-between text-xs mb-1.5">
+          <div className="mb-3">
+            <div className="flex items-center justify-between text-xs mb-1">
               <label htmlFor="wand-tolerance" className="text-[#C9D1D9]">
-                Tolerance (Ngưỡng sai lệch màu)
+                Tolerance (Ngưỡng lệch màu)
               </label>
               <span className="font-mono text-[#E6EDF3] tabular-nums">
                 {wandSettings.tolerance}
@@ -139,14 +145,12 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             />
           </div>
 
-          {/* Scope: Contiguous vs Global */}
-          <div className="mb-3.5">
-            <div className="text-xs text-[#C9D1D9] mb-1.5">Phạm vi bắt màu</div>
+          <div className="mb-3">
             <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0D1117] border border-[#232A36]">
               <button
                 type="button"
                 onClick={() => onUpdateWandSettings({ scope: "contiguous" })}
-                className={`px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   wandSettings.scope === "contiguous"
                     ? "bg-[#212936] text-[#F0F6FC]"
                     : "text-[#8B949E] hover:text-[#E6EDF3]"
@@ -157,7 +161,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
               <button
                 type="button"
                 onClick={() => onUpdateWandSettings({ scope: "global" })}
-                className={`px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                   wandSettings.scope === "global"
                     ? "bg-[#212936] text-[#F0F6FC]"
                     : "text-[#8B949E] hover:text-[#E6EDF3]"
@@ -168,9 +172,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             </div>
           </div>
 
-          {/* Feather */}
-          <div className="mb-3">
-            <div className="flex items-center justify-between text-xs mb-1.5">
+          <div className="mb-2.5">
+            <div className="flex items-center justify-between text-xs mb-1">
               <label htmlFor="wand-feather" className="text-[#C9D1D9]">
                 Làm mượt viền chuyển
               </label>
@@ -190,7 +193,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             />
           </div>
 
-          <div className="space-y-2">
+          <div className="space-y-1.5">
             <label className="flex items-center justify-between text-xs text-[#C9D1D9] cursor-pointer">
               <span>Khóa viền nét vẽ 2D</span>
               <input
@@ -219,7 +222,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             <button
               type="button"
               onClick={onReapplyLastWand}
-              className="mt-3 w-full px-3 py-1.5 rounded-md border border-[#2A3343] bg-[#161C27] hover:bg-[#1E2634] text-xs font-medium text-[#E6EDF3] transition-colors cursor-pointer whitespace-nowrap"
+              className="mt-2.5 w-full px-3 py-1.5 rounded-md border border-[#2A3343] bg-[#161C27] hover:bg-[#1E2634] text-xs font-medium text-[#E6EDF3] transition-colors cursor-pointer whitespace-nowrap"
             >
               Chạy lại tại điểm {lastPickedColor.hex}
             </button>
@@ -227,11 +230,122 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       </section>
 
-      {/* Section 2: Manual Erase & Restore Brush */}
+      {/* Section 2: Remove Grid Divider Lines & Outer White/Border Frame */}
       <section className="p-4 border-b border-[#232A36]">
         <div className="flex items-center justify-between mb-3">
-          <h2 className="text-sm font-semibold text-[#F0F6FC]">Thủ công & Khôi phục</h2>
-          <span className="text-xs text-[#6E7681]">Cọ vẽ</span>
+          <h2 className="text-sm font-semibold text-[#F0F6FC]">Xóa đường kẻ & Viền khung</h2>
+          <Grid3x3 className="w-3.5 h-3.5 text-[#6E7681]" />
+        </div>
+
+        {/* Grid Line Removal */}
+        <div className="space-y-2.5 pb-3.5 border-b border-[#1E2531]">
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <label htmlFor="grid-sensitivity" className="text-[#C9D1D9]">
+                Độ nhạy dò đường kẻ chia ô
+              </label>
+              <span className="font-mono text-[#E6EDF3] tabular-nums">
+                {gridBorderSettings.gridSensitivity}%
+              </span>
+            </div>
+            <input
+              id="grid-sensitivity"
+              type="range"
+              min={10}
+              max={100}
+              value={gridBorderSettings.gridSensitivity}
+              onChange={(e) =>
+                onUpdateGridBorderSettings({ gridSensitivity: Number(e.target.value) })
+              }
+              className="w-full studio-slider"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <label htmlFor="grid-width" className="text-[#C9D1D9]">
+                Độ dày đường kẻ tối đa
+              </label>
+              <span className="font-mono text-[#E6EDF3] tabular-nums">
+                {gridBorderSettings.maxGridLineWidth} px
+              </span>
+            </div>
+            <input
+              id="grid-width"
+              type="range"
+              min={1}
+              max={12}
+              value={gridBorderSettings.maxGridLineWidth}
+              onChange={(e) =>
+                onUpdateGridBorderSettings({ maxGridLineWidth: Number(e.target.value) })
+              }
+              className="w-full studio-slider"
+            />
+          </div>
+
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onRemoveGridLines}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#2A3343] bg-[#161C27] hover:bg-[#1E2634] disabled:opacity-45 text-xs font-medium text-[#E6EDF3] transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            <Grid3x3 className="w-3.5 h-3.5 text-sky-400" />
+            <span>Xóa sạch đường kẻ chia ô</span>
+          </button>
+        </div>
+
+        {/* Outer Frame Removal */}
+        <div className="pt-3.5 space-y-2.5">
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1">
+              <label htmlFor="border-thickness" className="text-[#C9D1D9]">
+                Độ dày viền khung ngoài
+              </label>
+              <span className="font-mono text-[#E6EDF3] tabular-nums">
+                {gridBorderSettings.borderThickness} px
+              </span>
+            </div>
+            <input
+              id="border-thickness"
+              type="range"
+              min={1}
+              max={24}
+              value={gridBorderSettings.borderThickness}
+              onChange={(e) =>
+                onUpdateGridBorderSettings({ borderThickness: Number(e.target.value) })
+              }
+              className="w-full studio-slider"
+            />
+          </div>
+
+          <label className="flex items-center justify-between text-xs text-[#C9D1D9] cursor-pointer">
+            <span>Xóa tuyệt đối mọi màu ở mép ảnh</span>
+            <input
+              type="checkbox"
+              checked={gridBorderSettings.forceOuterBorder}
+              onChange={(e) =>
+                onUpdateGridBorderSettings({ forceOuterBorder: e.target.checked })
+              }
+              className="accent-sky-500 w-3.5 h-3.5 cursor-pointer"
+            />
+          </label>
+
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onRemoveOuterBorder}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md border border-[#2A3343] bg-[#161C27] hover:bg-[#1E2634] disabled:opacity-45 text-xs font-medium text-[#E6EDF3] transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+          >
+            <Frame className="w-3.5 h-3.5 text-sky-400" />
+            <span>Xóa sạch đường viền toàn ảnh</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Section 3: Manual Hand-Erase & Restore */}
+      <section className="p-4 border-b border-[#232A36]">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-sm font-semibold text-[#F0F6FC]">Xóa tay thủ công & Khôi phục</h2>
         </div>
 
         <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#0D1117] border border-[#232A36] mb-3.5">
@@ -239,20 +353,20 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             type="button"
             disabled={!doc}
             onClick={() => onSelectTool("erase")}
-            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+            className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
               tool === "erase"
                 ? "bg-[#212936] text-[#F0F6FC]"
                 : "text-[#8B949E] hover:text-[#E6EDF3]"
             }`}
           >
             <Eraser className="w-3.5 h-3.5" />
-            <span>Tẩy nền</span>
+            <span>Cọ tẩy tay</span>
           </button>
           <button
             type="button"
             disabled={!doc}
             onClick={() => onSelectTool("restore")}
-            className={`inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+            className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
               tool === "restore"
                 ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
                 : "text-[#8B949E] hover:text-[#E6EDF3]"
@@ -261,11 +375,44 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             <Paintbrush className="w-3.5 h-3.5" />
             <span>Khôi phục</span>
           </button>
+          <button
+            type="button"
+            disabled={!doc}
+            onClick={() => onSelectTool("box-erase")}
+            className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+              tool === "box-erase"
+                ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40"
+                : "text-[#8B949E] hover:text-[#E6EDF3]"
+            }`}
+          >
+            <SquareDashed className="w-3.5 h-3.5" />
+            <span>Khung xóa</span>
+          </button>
+          <button
+            type="button"
+            disabled={!doc}
+            onClick={() => onSelectTool("lasso-erase")}
+            className={`inline-flex items-center justify-center gap-1.5 px-2 py-1.5 rounded text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+              tool === "lasso-erase"
+                ? "bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40"
+                : "text-[#8B949E] hover:text-[#E6EDF3]"
+            }`}
+          >
+            <Lasso className="w-3.5 h-3.5" />
+            <span>Khoanh Lasso</span>
+          </button>
         </div>
 
-        {/* Brush Size */}
-        <div className="mb-3.5">
-          <div className="flex items-center justify-between text-xs mb-1.5">
+        {(tool === "box-erase" || tool === "lasso-erase") && (
+          <p className="text-xs text-[#8B949E] mb-3 leading-relaxed">
+            {tool === "box-erase"
+              ? "Kéo chuột tạo khung chữ nhật trên ảnh để xóa sạch vùng bên trong."
+              : "Giữ và vẽ vòng khoanh tự do quanh vùng thừa, thả chuột để xóa sạch."}
+          </p>
+        )}
+
+        <div className="mb-3">
+          <div className="flex items-center justify-between text-xs mb-1">
             <label htmlFor="brush-size" className="text-[#C9D1D9]">
               Kích thước cọ
             </label>
@@ -282,9 +429,8 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           />
         </div>
 
-        {/* Brush Hardness */}
-        <div className="mb-3.5">
-          <div className="flex items-center justify-between text-xs mb-1.5">
+        <div className="mb-3">
+          <div className="flex items-center justify-between text-xs mb-1">
             <label htmlFor="brush-hardness" className="text-[#C9D1D9]">
               Độ cứng viền (Hardness)
             </label>
@@ -303,9 +449,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           />
         </div>
 
-        <div className="space-y-2.5">
+        <div className="space-y-2">
           <label className="flex items-center justify-between text-xs text-[#C9D1D9] cursor-pointer">
-            <span>Smart Edge (Ưu tiên giữ nét 2D)</span>
+            <span>Khóa nét 2D khi tô (Smart Edge)</span>
             <input
               type="checkbox"
               checked={brushSettings.smartEdge}
@@ -325,9 +471,9 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       </section>
 
-      {/* Section 3: Animation Edge Cleanup */}
+      {/* Section 4: Animation Edge Cleanup */}
       <section className="p-4 border-b border-[#232A36]">
-        <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center justify-between mb-2.5">
           <h2 className="text-sm font-semibold text-[#F0F6FC]">Làm sạch viền Animation</h2>
           <Sliders className="w-3.5 h-3.5 text-[#6E7681]" />
         </div>
@@ -337,7 +483,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             disabled={disabled}
             onClick={onDefringe}
             className="px-3 py-2 rounded-md border border-[#2A3343] bg-[#161C27] hover:bg-[#1E2634] disabled:opacity-45 text-xs font-medium text-[#E6EDF3] transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
-            title="Khử viền trắng hoặc ám màu xanh quanh đường biên nhân vật"
           >
             Khử viền Halo
           </button>
@@ -346,7 +491,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
             disabled={disabled}
             onClick={onErode}
             className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-md border border-[#2A3343] bg-[#161C27] hover:bg-[#1E2634] disabled:opacity-45 text-xs font-medium text-[#E6EDF3] transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
-            title="Gọt gọn 1px viền dư bên ngoài"
           >
             <Scissors className="w-3 h-3" />
             <span>Co viền 1px</span>
@@ -354,7 +498,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
         </div>
       </section>
 
-      {/* Section 4: Export True Alpha PNG */}
+      {/* Section 5: Export True Alpha PNG */}
       <section className="p-4 mt-auto">
         <div className="flex items-center justify-between mb-2.5 text-xs">
           <span className="text-[#8B949E]">Vùng nhân vật giữ lại</span>
@@ -372,7 +516,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ? "bg-[#212936] text-[#F0F6FC]"
                 : "text-[#8B949E] hover:text-[#E6EDF3]"
             }`}
-            title="Giữ nguyên khung ảnh gốc để khớp tọa độ sprite animation"
           >
             Giữ khung gốc
           </button>
@@ -384,7 +527,6 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 ? "bg-[#212936] text-[#F0F6FC]"
                 : "text-[#8B949E] hover:text-[#E6EDF3]"
             }`}
-            title="Tự động cắt gọn phần trong suốt dư thừa quanh nhân vật"
           >
             Cắt sát lề
           </button>
